@@ -52,6 +52,48 @@ magicnet_singbox_proxylink_source_is_singbox_json() (
         "$_proxylink_detect_source_file" >/dev/null 2>&1
 )
 
+# Proxylink projects native sing-box nodes through its own node model and can
+# omit outbound fields it does not know. Restore source-owned multiplex options
+# only when the complete node identity matches; never copy them by list index or
+# name alone, because repeated names may refer to different endpoints.
+magicnet_singbox_proxylink_restore_multiplex() (
+    _multiplex_source="$1"
+    _multiplex_converted="$2"
+    _multiplex_jq=$(magicnet_singbox_proxylink_jq) || return 1
+    _multiplex_tmp="${_multiplex_converted}.multiplex.$$"
+    umask 077
+    trap 'rm -f "$_multiplex_tmp"' 0 1 2 3 15
+
+    # shellcheck disable=SC2016 # jq filters are intentionally single-quoted.
+    "$_multiplex_jq" -n \
+        --slurpfile source "$_multiplex_source" \
+        --slurpfile converted "$_multiplex_converted" -e '
+      def source_nodes:
+        if (.outbounds | type) == "array" then .outbounds
+        elif (.type | type) == "string" and (.server | type) == "string" then [.]
+        else [] end;
+      def node_identity:
+        [(.tag // null), (.type // null), (.server // null), (.server_port // null)];
+      ([$source[0] | source_nodes[]
+        | select(has("multiplex")
+          and (.tag | type) == "string" and (.type | type) == "string"
+          and (.server | type) == "string" and (.server_port | type) == "number")]) as $source_mux
+      | $converted[0]
+      | if ($source_mux | length) == 0 then .
+        else
+          .outbounds = (.outbounds | map(
+            . as $node
+            | ([$source_mux[] | select(node_identity == ($node | node_identity)) | .multiplex] | unique) as $requested
+            | if ($requested | length) == 1 then .multiplex = $requested[0]
+              elif ($requested | length) == 0 then .
+              else error("ambiguous source multiplex identity")
+              end
+          ))
+        end
+    ' >"$_multiplex_tmp" || return 1
+    chmod 600 "$_multiplex_tmp" && mv -f "$_multiplex_tmp" "$_multiplex_converted"
+)
+
 magicnet_singbox_run_proxylink_source() {
     _proxylink_source_bin="$1"
     _proxylink_source_file="$2"
@@ -71,7 +113,11 @@ magicnet_singbox_run_proxylink_source() {
         MAGICNET_SUB_CONVERTER_FORMAT=singbox
         if magicnet_singbox_run_proxylink "$_proxylink_source_bin" -singbox "$_proxylink_source_for" \
             -format singbox -o "$_proxylink_output_file"; then
-            _proxylink_source_rc=0
+            if magicnet_singbox_proxylink_restore_multiplex "$_proxylink_source_for" "$_proxylink_output_file"; then
+                _proxylink_source_rc=0
+            else
+                _proxylink_source_rc=$?
+            fi
         else
             _proxylink_source_rc=$?
         fi

@@ -877,6 +877,58 @@ magicnet_singbox_update_subscription_unlocked
         self.assertEqual(nodes[0]['transport']['path'], '/fixture')
         self.assertNotIn('insecure', nodes[0]['tls'])
 
+    def singbox_multiplex_fixture(self):
+        multiplex = {
+            'enabled': True,
+            'protocol': 'smux',
+            'max_connections': 4,
+            'max_streams': 512,
+            'padding': True,
+        }
+        source = self.file('singbox-multiplex.json', json.dumps({'outbounds': [
+            {
+                'type': 'trojan', 'tag': 'hk-mux', 'server': '192.0.2.10',
+                'server_port': 443, 'password': 'fixture',
+                'tls': {'enabled': True, 'server_name': 'tls.example.invalid'},
+                'transport': {
+                    'type': 'ws', 'path': '/fixture',
+                    'headers': {'Host': 'tls.example.invalid'},
+                },
+                'multiplex': multiplex,
+            },
+            {
+                'type': 'shadowsocks', 'tag': 'jp-mux', 'server': '192.0.2.20',
+                'server_port': 27311, 'method': '2022-blake3-aes-128-gcm',
+                'password': 'fixture:fixture', 'multiplex': multiplex,
+            },
+            {
+                'type': 'trojan', 'tag': 'plain-control', 'server': '192.0.2.30',
+                'server_port': 443, 'password': 'fixture',
+                'tls': {'enabled': True, 'server_name': 'plain.example.invalid'},
+            },
+        ]}))
+        return source, multiplex
+
+    def check_singbox_multiplex_preserved(self, converter):
+        source, multiplex = self.singbox_multiplex_fixture()
+        nodes = self.convert([source], converter, expected=3)
+        self.assertEqual(nodes['hk-mux']['multiplex'], multiplex)
+        self.assertEqual(nodes['jp-mux']['multiplex'], multiplex)
+        self.assertNotIn('multiplex', nodes['plain-control'])
+
+    def test_singbox_json_multiplex_survives_converter_field_projection(self):
+        jq = shlex.quote(shutil.which('jq') or 'jq')
+        converter = self.file('converter', '#!/bin/sh\n'
+            'while [ "$#" -gt 0 ]; do case "$1" in -singbox) src="$2"; shift;; '
+            '-o) out="$2"; shift;; esac; shift; done\n'
+            f'{jq} \'del(.outbounds[].multiplex)\' "$src" >"$out"\n')
+        converter.chmod(0o700)
+        self.check_singbox_multiplex_preserved(converter)
+
+    @unittest.skipUnless(CONVERTER, 'real converter is exercised by the evidence job')
+    def test_real_singbox_json_multiplex_survives_converter_field_projection(self):
+        self.check_singbox_multiplex_preserved(CONVERTER)
+
     def convert(self, files, converter, expected=0, success=True):
         sources = self.file('sources.txt', ''.join(str(p) + '\n' for p in files))
         out = self.root / 'out.json'
